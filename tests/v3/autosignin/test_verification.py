@@ -14,12 +14,15 @@ from app.plugins.autosignin.result import (
     SiteResult,
     has_login_evidence,
     has_signin_evidence,
+    is_challenge_page,
 )
 from app.plugins.autosignin.sites import _ISiteSigninHandler
+from app.plugins.autosignin.sites.agsvpt import AGSVPT
 from app.plugins.autosignin.sites.btschool import BTSchool
 from app.plugins.autosignin.sites.hares import Hares
 from app.plugins.autosignin.sites.hdchina import HDChina
 from app.plugins.autosignin.sites.hdsky import HDSky
+from app.plugins.autosignin.sites import hdsky
 from app.plugins.autosignin.sites.hdupt import HDUpt
 from app.plugins.autosignin.sites.mteam import MTorrent
 from app.plugins.autosignin.sites.opencd import Opencd
@@ -29,6 +32,13 @@ from app.plugins.autosignin.sites.yema import YemaPT
 
 _LOGIN = '<a href="logout.php">退出</a>'
 _SIGNED = _LOGIN + '<span>今日已签到</span>'
+# 宿主只认三个挑战页标题，下面三种是它漏掉的常见形态。
+_CF_1020 = ('<html><title>Attention Required! | Cloudflare</title>'
+            '<body><p>Error code: 1020</p></body></html>')
+_CF_JS = ('<html><title>站点首页</title><script>window._cf_chl_opt = {};</script>'
+          '<p>Enable JavaScript and cookies to continue</p></html>')
+_CF_LOCALIZED = '<html><title>请稍候… | 安全验证</title><p>正在检查您的浏览器</p></html>'
+CHALLENGE_PAGES = [_CF_1020, _CF_JS, _CF_LOCALIZED]
 
 
 def site_info(**overrides):
@@ -58,12 +68,19 @@ def response(text="", status=200, payload=None):
     '<html><head><title>签到成功</title></head><body>' + _LOGIN + '</body></html>',
     _LOGIN + '<textarea>签到成功</textarea>',
     _LOGIN + '<input type="text" value="签到成功">',
+    _LOGIN + '<div class="att-legend"><span class="att-signed">已签到</span><span>漏签</span></div>',
+    _LOGIN + '<div><span>已签到</span><span>补签</span><span>漏签</span></div>',
+    _LOGIN + '<table><tr><td class="att-signed">已签到</td><td class="att-today">17</td></tr></table>',
+    _LOGIN + '<p>昨天已签到</p><span>已签到</span>',
+    _LOGIN + '<b>今日已签到 ✓</b><button>立即签到</button>',
+    _LOGIN + '<span hidden>今日已签到 ✓</span>',
     _LOGIN + '<p>未签到</p><span>今日已签到</span>',
     _LOGIN + '<p>签到成功后可获得奖励</p>',
     _LOGIN + '<p>未签到成功</p>',
     '<form><input type="password"></form><p>签到成功</p>',
     '<html><title>Just a moment...</title><p>Checking your browser</p></html>',
     "",
+    *CHALLENGE_PAGES,
 ])
 def test_generic_requires_signin_evidence(monkeypatch, render, page):
     """登录、表单、模板、失败页和 Cloudflare 页面都不能返回签到成功。"""
@@ -89,6 +106,12 @@ def test_generic_requires_signin_evidence(monkeypatch, render, page):
     _LOGIN + '<p>本次签到获得 <b>20</b> 个魔力值。</p>',
     _LOGIN + '<p>今天签到您获得 <b>90</b> 点魔力值</p>',
     _LOGIN + '<span>今日已簽到</span>',
+    _LOGIN + '<b>今日已签到 ✓</b>（连续 3 天，今日获得 10 魔力值）',
+    _LOGIN + '<p>今日已签到 <span>✓</span>（连续 3 天，今日获得 10 魔力值）</p>',
+    _LOGIN + '<b>今天已簽到 ✔</b><div class="att-legend"><span>已签到</span><span>漏签</span></div>',
+    _LOGIN + '<input type="button" value="已签到" disabled>',
+    _LOGIN + '<button disabled>已签到</button>',
+    _LOGIN + '<a href="attendance.php">已签到</a>',
     _LOGIN + '<span>签到已得20魔力</span>',
     _LOGIN + '<p>You have already attend, no refresh please.</p>',
     _LOGIN + '<p>You have already attended <b>20</b> days, Continuous <b>2</b> days, this time you will get <b>10</b> bonus.</p>',
@@ -100,6 +123,36 @@ def test_generic_preserves_confirmed_results(monkeypatch, render, page):
     monkeypatch.setattr("app.plugins.autosignin.PlaywrightHelper", Mock(return_value=SimpleNamespace(
         get_page_source=Mock(return_value=page))))
     assert AutoSignIn._AutoSignIn__signin_base(site_info(render=render)) == SiteResult("测试站", "签到成功", True, True)
+
+
+_CF_JSD = (_LOGIN + '<span>今日已签到</span>'
+          '<script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script>')
+
+
+def test_bot_detection_script_on_normal_page_is_not_challenge():
+    """开了 JS 检测的正常页面会注入 challenge-platform 脚本，不能判成挑战页。"""
+    assert not is_challenge_page(_CF_JSD)
+    assert has_login_evidence(_CF_JSD) and has_signin_evidence(_CF_JSD)
+
+
+@pytest.mark.parametrize("page", CHALLENGE_PAGES)
+def test_challenge_page_never_proves_login_or_signin(page):
+    """带导航和“已签到”字样的挑战页、拦截页仍不是登录或签到凭据。"""
+    wrapped = _LOGIN + '<p>今日已签到</p>' + page
+    assert is_challenge_page(page) and is_challenge_page(wrapped)
+    assert not has_login_evidence(wrapped)
+    assert not has_signin_evidence(wrapped)
+
+
+@pytest.mark.parametrize("message", ["已签到", "已簽到", "已经签到", "已經簽到"])
+def test_standalone_api_status_remains_confirmed(message):
+    """独立业务回执保留裸已签到状态，不能与网页里的日历图例混为一谈。"""
+    assert has_signin_evidence(message)
+
+
+def test_isolated_calendar_legend_is_not_api_status():
+    """只含裸状态的日历图例 HTML 也不能被当成独立接口回执。"""
+    assert not has_signin_evidence('<div class="att-legend"><span>已签到</span></div>')
 
 
 @pytest.mark.parametrize("status", [302, 403, 404, 500])
@@ -189,6 +242,7 @@ def test_confirmed_login_does_not_need_second_request(monkeypatch, render):
     ('<form><input type="password"></form>', "Cookie已失效"),
     ("维护中", "未识别到登录状态"),
     ('<html><title>Just a moment...</title><p>Checking your browser</p></html>', "Cloudflare"),
+    *[(page, "Cloudflare") for page in CHALLENGE_PAGES],
     ("", "空页面"),
     ('<template>' + _LOGIN + '</template>', "未识别到登录状态"),
 ])
@@ -432,24 +486,41 @@ def test_business_errors_are_not_duplicate_signins(monkeypatch, handler, module,
 
 
 @pytest.mark.parametrize("state, success", [("success", True), ("error", False), ("false", False), (False, False), (True, False)])
-@pytest.mark.parametrize("handler, module", [(HDChina, "hdchina"), (Opencd, "opencd")])
-def test_state_string_must_equal_success(monkeypatch, handler, module, state, success):
+def test_state_string_must_equal_success(monkeypatch, state, success):
     """非空 error/false 字符串和非约定布尔值都不能作为 state=success 使用。"""
     request = SimpleNamespace(
         get_res=Mock(return_value=response(_LOGIN + '<meta name="x-csrf" content="test">')),
         post_res=Mock(return_value=response(payload={"state": state})),
     )
-    monkeypatch.setattr(f"app.plugins.autosignin.sites.{module}.RequestUtils", Mock(return_value=request))
-    if handler is Opencd:
-        form = '<form id="frmSignin"><img src="code.png"><input name="imagehash" value="test"></form>'
-        # 签到日志链接可能始终存在，不能仅凭该链接跳过真正签到请求。
-        monkeypatch.setattr(handler, "get_page_source", Mock(side_effect=[
-            _LOGIN + '<a href="/plugin_sign-in.php?cmd=show-log">签到日志</a>', form,
-        ]))
-        monkeypatch.setattr("app.plugins.autosignin.sites.opencd.OcrHelper", Mock(return_value=SimpleNamespace(
-            get_captcha_text=Mock(return_value="ABCDEF"))))
-    assert handler().signin(site_info(cookie="hdchina=test"))[0] is success
+    monkeypatch.setattr("app.plugins.autosignin.sites.hdchina.RequestUtils", Mock(return_value=request))
+    assert HDChina().signin(site_info(cookie="hdchina=test"))[0] is success
     request.post_res.assert_called_once()
+
+
+@pytest.mark.parametrize("payload, expected, submits", [
+    ({"state": "success"}, (True, "签到成功"), 1),
+    ({"state": False}, (True, "今日已签到（接口未返回原因）"), 1),
+    ({"state": "false"}, (True, "今日已签到（接口未返回原因）"), 1),
+    ({"state": "false", "msg": "验证码错误"}, (False, "签到失败，签到接口返回 HTTP 200：验证码错误"), 3),
+    ({"state": "error"}, (False, "签到失败，签到接口返回 HTTP 200：未返回成功状态"), 1),
+    ({"state": True}, (False, "签到失败，签到接口返回 HTTP 200：未返回成功状态"), 1),
+])
+def test_opencd_state_false_without_reason_is_duplicate_signin(monkeypatch, payload, expected, submits):
+    """实测：验证码错误带 msg，当日已签到只回不带原因的 state=false；其余状态仍不算成功。"""
+    form = ('<form id="frmSignin"><img src="code.png"><input name="imagehash" value="test">'
+            '<input name="csrf_token" value="test-csrf"></form>')
+    request = SimpleNamespace(
+        get_res=Mock(return_value=response(form)),
+        post_res=Mock(return_value=response(payload=payload)),
+    )
+    monkeypatch.setattr("app.plugins.autosignin.sites.opencd.RequestUtils", Mock(return_value=request))
+    # 签到日志链接可能始终存在，不能仅凭该链接跳过真正签到请求。
+    monkeypatch.setattr(Opencd, "get_page_source", Mock(return_value=
+        _LOGIN + '<a href="/plugin_sign-in.php?cmd=show-log">签到日志</a>'))
+    monkeypatch.setattr("app.plugins.autosignin.sites.opencd.OcrHelper", Mock(return_value=SimpleNamespace(
+        get_captcha_text=Mock(return_value="ABCDEF"))))
+    assert Opencd().signin(site_info(cookie="opencd=test")) == expected
+    assert request.post_res.call_count == submits
 
 
 @pytest.mark.parametrize("payload, success", [({"success": True}, True), ({"success": "false"}, False),
@@ -457,14 +528,164 @@ def test_state_string_must_equal_success(monkeypatch, handler, module, state, su
 def test_hdsky_boolean_result_is_not_string_truthiness(monkeypatch, payload, success):
     """天空签到接口严格读取布尔值，字符串 false 不能冒充成功。"""
     monkeypatch.setattr(HDSky, "get_page_source", Mock(return_value=_LOGIN))
-    request = SimpleNamespace(post_res=Mock(side_effect=[
-        response(payload={"success": True, "code": "image-hash"}),
-        response(payload={**payload, "message": "invalid_imagehash"}),
-    ]))
-    monkeypatch.setattr("app.plugins.autosignin.sites.hdsky.RequestUtils", Mock(return_value=request))
+    hashes = []
+
+    def post(url=None, data=None, **_kwargs):
+        if url.endswith("image_code_ajax.php"):
+            hashes.append(len(hashes) + 1)
+            return response(payload={"success": True, "code": f"hash-{len(hashes)}"})
+        return response(payload={**payload, "message": "invalid_imagehash"})
+
+    monkeypatch.setattr("app.plugins.autosignin.sites.hdsky.RequestUtils",
+                        Mock(return_value=SimpleNamespace(post_res=Mock(side_effect=post))))
+    monkeypatch.setattr("app.plugins.autosignin.sites.hdsky.time.sleep", Mock())
+    monkeypatch.setattr("app.plugins.autosignin.sites.hdsky.time.monotonic", Mock(return_value=0.0))
     monkeypatch.setattr("app.plugins.autosignin.sites.hdsky.OcrHelper", Mock(return_value=SimpleNamespace(
         get_captcha_text=Mock(return_value="ABCDEF"))))
     assert HDSky().signin(site_info())[0] is success
+
+
+def test_hdsky_invalid_captcha_switches_image_and_retries(monkeypatch):
+    """站点判验证码错误后换新图重试，第二轮提交成功。"""
+    monkeypatch.setattr(HDSky, "get_page_source", Mock(return_value=_LOGIN))
+    submitted = []
+
+    def post(url=None, data=None, **_kwargs):
+        if url.endswith("image_code_ajax.php"):
+            return response(payload={"success": True, "code": f"hash-{len(submitted) + 1}"})
+        submitted.append(data)
+        if len(submitted) == 1:
+            return response(payload={"success": False, "message": "invalid_imagehash"})
+        return response(payload={"success": True})
+
+    monkeypatch.setattr("app.plugins.autosignin.sites.hdsky.RequestUtils",
+                        Mock(return_value=SimpleNamespace(post_res=Mock(side_effect=post))))
+    monkeypatch.setattr("app.plugins.autosignin.sites.hdsky.time.sleep", Mock())
+    monkeypatch.setattr("app.plugins.autosignin.sites.hdsky.time.monotonic", Mock(return_value=0.0))
+    monkeypatch.setattr("app.plugins.autosignin.sites.hdsky.OcrHelper", Mock(return_value=SimpleNamespace(
+        get_captcha_text=Mock(return_value="ABCDEF"))))
+
+    assert HDSky().signin(site_info()) == (True, "签到成功")
+    assert [item["imagehash"] for item in submitted] == ["hash-1", "hash-2"]
+
+
+def test_hdsky_submit_without_response_stops(monkeypatch):
+    """提交未收到响应时直接结束，不重复提交。"""
+    monkeypatch.setattr(HDSky, "get_page_source", Mock(return_value=_LOGIN))
+    submitted = []
+
+    def post(url=None, data=None, **_kwargs):
+        if url.endswith("image_code_ajax.php"):
+            return response(payload={"success": True, "code": "hash-1"})
+        submitted.append(data)
+        return None
+
+    monkeypatch.setattr("app.plugins.autosignin.sites.hdsky.RequestUtils",
+                        Mock(return_value=SimpleNamespace(post_res=Mock(side_effect=post))))
+    monkeypatch.setattr("app.plugins.autosignin.sites.hdsky.time.sleep", Mock())
+    monkeypatch.setattr("app.plugins.autosignin.sites.hdsky.time.monotonic", Mock(return_value=0.0))
+    monkeypatch.setattr("app.plugins.autosignin.sites.hdsky.OcrHelper", Mock(return_value=SimpleNamespace(
+        get_captcha_text=Mock(return_value="ABCDEF"))))
+
+    assert HDSky().signin(site_info()) == (False, "签到失败，签到接口请求失败：未收到响应")
+    assert len(submitted) == 1
+
+
+def test_hdsky_duplicate_signin_is_confirmed(monkeypatch):
+    """站点回 date_unmatch 视为今日已签到，不再重试。"""
+    monkeypatch.setattr(HDSky, "get_page_source", Mock(return_value=_LOGIN))
+    submitted = []
+
+    def post(url=None, data=None, **_kwargs):
+        if url.endswith("image_code_ajax.php"):
+            return response(payload={"success": True, "code": "hash-1"})
+        submitted.append(data)
+        return response(payload={"success": False, "message": "date_unmatch"})
+
+    monkeypatch.setattr("app.plugins.autosignin.sites.hdsky.RequestUtils",
+                        Mock(return_value=SimpleNamespace(post_res=Mock(side_effect=post))))
+    monkeypatch.setattr("app.plugins.autosignin.sites.hdsky.time.sleep", Mock())
+    monkeypatch.setattr("app.plugins.autosignin.sites.hdsky.time.monotonic", Mock(return_value=0.0))
+    monkeypatch.setattr("app.plugins.autosignin.sites.hdsky.OcrHelper", Mock(return_value=SimpleNamespace(
+        get_captcha_text=Mock(return_value="ABCDEF"))))
+
+    assert HDSky().signin(site_info()) == (True, "今日已签到")
+    assert len(submitted) == 1
+
+
+def test_hdsky_challenge_homepage_fails_without_requests(monkeypatch):
+    """首页是 Cloudflare 挑战页时直接失败，不取验证码也不提交。"""
+    challenge = ('<html><title>Just a moment...</title>'
+                 '<script src="/cdn-cgi/challenge-platform/h/g/orchestrate/chl_page/v1?ray=x"></script></html>')
+    monkeypatch.setattr(HDSky, "get_page_source", Mock(return_value=challenge))
+    request = SimpleNamespace(post_res=Mock())
+    monkeypatch.setattr("app.plugins.autosignin.sites.hdsky.RequestUtils", Mock(return_value=request))
+
+    assert HDSky().signin(site_info()) == (False, "签到失败，站点被Cloudflare防护，请打开站点浏览器仿真")
+    request.post_res.assert_not_called()
+
+
+def test_hdsky_challenge_on_submit_reports_protection_once(monkeypatch):
+    """提交被 Cloudflare 拦截时按防护失败上报，只提交一次。"""
+    monkeypatch.setattr(HDSky, "get_page_source", Mock(return_value=_LOGIN))
+    submitted = []
+
+    def post(url=None, data=None, **_kwargs):
+        if url.endswith("image_code_ajax.php"):
+            return response(payload={"success": True, "code": "hash-1"})
+        submitted.append(data)
+        return response(text='<html><title>Just a moment...</title>cf_chl_opt</html>')
+
+    monkeypatch.setattr("app.plugins.autosignin.sites.hdsky.RequestUtils",
+                        Mock(return_value=SimpleNamespace(post_res=Mock(side_effect=post))))
+    monkeypatch.setattr("app.plugins.autosignin.sites.hdsky.time.sleep", Mock())
+    monkeypatch.setattr("app.plugins.autosignin.sites.hdsky.time.monotonic", Mock(return_value=0.0))
+    monkeypatch.setattr("app.plugins.autosignin.sites.hdsky.OcrHelper", Mock(return_value=SimpleNamespace(
+        get_captcha_text=Mock(return_value="ABCDEF"))))
+
+    assert HDSky().signin(site_info()) == (False, "签到失败，站点被Cloudflare防护，请打开站点浏览器仿真")
+    assert len(submitted) == 1
+
+
+def test_hdsky_duration_budget_stops_before_captcha(monkeypatch):
+    """首页耗时用尽单站预算时不再取验证码或提交。"""
+    monkeypatch.setattr(HDSky, "get_page_source", Mock(return_value=_LOGIN))
+    budget = max(hdsky.MAX_DURATION, 15 + 30)
+    ticks = iter([0.0, float(budget + 1)])
+    monkeypatch.setattr("app.plugins.autosignin.sites.hdsky.time.monotonic",
+                        Mock(side_effect=lambda: next(ticks, float(budget + 1))))
+    request = SimpleNamespace(post_res=Mock())
+    monkeypatch.setattr("app.plugins.autosignin.sites.hdsky.RequestUtils", Mock(return_value=request))
+
+    expected = f"签到失败，单站签到超时（超过 {budget} 秒）"
+    assert HDSky().signin(site_info()) == (False, expected)
+    request.post_res.assert_not_called()
+
+
+def test_hdsky_unreadable_captcha_switches_image_and_caps_ocr(monkeypatch):
+    """识别不出六位码时换图重试，识别总次数封顶且不提交。"""
+    monkeypatch.setattr(HDSky, "get_page_source", Mock(return_value=_LOGIN))
+    fetches, submitted = [], []
+
+    def post(url=None, data=None, **_kwargs):
+        if url.endswith("image_code_ajax.php"):
+            fetches.append(data)
+            return response(payload={"success": True, "code": f"hash-{len(fetches)}"})
+        submitted.append(data)
+        return response(payload={"success": False, "message": "invalid_imagehash"})
+
+    ocr = Mock(return_value="12")
+    monkeypatch.setattr("app.plugins.autosignin.sites.hdsky.RequestUtils",
+                        Mock(return_value=SimpleNamespace(post_res=Mock(side_effect=post))))
+    monkeypatch.setattr("app.plugins.autosignin.sites.hdsky.time.sleep", Mock())
+    monkeypatch.setattr("app.plugins.autosignin.sites.hdsky.time.monotonic", Mock(return_value=0.0))
+    monkeypatch.setattr("app.plugins.autosignin.sites.hdsky.OcrHelper",
+                        Mock(return_value=SimpleNamespace(get_captcha_text=ocr)))
+
+    assert HDSky().signin(site_info()) == (False, "签到失败：未获取到验证码")
+    assert ocr.call_count == 8
+    assert len(fetches) == 2
+    assert submitted == []
 
 
 @pytest.mark.parametrize("body, checked_page, success", [
@@ -561,3 +782,68 @@ def test_quiz_reward_text_requires_completed_state(monkeypatch, module_name, cla
     if module_name == "52pt":
         kwargs["timeout"] = 15
     assert getattr(handler(), f"_{class_name}__signin")(**kwargs)[0] is success
+
+
+def test_hdchina_signs_in_on_hdwing_domain(monkeypatch):
+    """瓷器重开后改用 hdwing.org，站点匹配、首页读取和签到提交都必须指向新域名。"""
+    assert HDChina.match("https://hdwing.org/")
+    request = SimpleNamespace(
+        get_res=Mock(return_value=response(_LOGIN + '<meta name="x-csrf" content="test">')),
+        post_res=Mock(return_value=response(payload={"state": "success"})),
+    )
+    monkeypatch.setattr("app.plugins.autosignin.sites.hdchina.RequestUtils", Mock(return_value=request))
+    assert HDChina().signin(site_info(url="https://hdwing.org/", cookie="hdchina=test"))[0] is True
+    request.get_res.assert_called_once_with(url="https://hdwing.org/index.php")
+    assert request.post_res.call_args.kwargs["url"] == "https://hdwing.org/plugin_sign-in.php?cmd=signin"
+
+
+@pytest.mark.parametrize("handler, url, matched", [
+    (AGSVPT, "https://agsvpt.com/", True),
+    (AGSVPT, "https://agsvpt.cn/", True),
+    (AGSVPT, "https://pt.agsvpt.cn/", True),
+    (AGSVPT, "https://agsvpt.example/", False),
+    (MTorrent, "https://kp.m-team.cc/", True),
+    (MTorrent, "https://m-team.cc/", True),
+    (MTorrent, "https://m-team.io/", True),
+    (MTorrent, "https://notm-team.cc/", False),
+    (MTorrent, "https://m-team.cc.evil.example/", False),
+    (PTerClub, "https://pterclub.net/", True),
+    (PTerClub, "https://www.pterclub.net/", True),
+    (PTerClub, "https://pterclub.com/", False),
+    (PTerClub, "https://pterclub.example/", False),
+])
+def test_site_alias_domains_match(handler, url, matched):
+    """同一站点的备用域名与子域都要命中专用处理器，停用域名与相近域名不能误命中。"""
+    assert handler.match(url) is matched
+
+
+def test_pterclub_signs_in_on_configured_domain(monkeypatch):
+    """猫站现用 pterclub.net，签到接口必须跟随站点配置地址而不是写死旧域。"""
+    page = Mock(return_value=json.dumps({"status": "1"}))
+    monkeypatch.setattr(PTerClub, "get_page_source", page)
+    assert PTerClub().signin(site_info(url="https://pterclub.net/"))[0] is True
+    assert page.call_args.kwargs["url"] == "https://pterclub.net/attendance-ajax.php"
+
+
+@pytest.mark.parametrize("url", ["https://pterclub.net/index.php", "https://pterclub.net"])
+def test_pterclub_attendance_url_drops_configured_file_path(monkeypatch, url):
+    """站点地址里带具体文件时，签到接口仍应拼在主域下而不是接在文件后面。"""
+    page = Mock(return_value=json.dumps({"status": "1"}))
+    monkeypatch.setattr(PTerClub, "get_page_source", page)
+    assert PTerClub().signin(site_info(url=url))[0] is True
+    assert page.call_args.kwargs["url"] == "https://pterclub.net/attendance-ajax.php"
+
+
+def test_agsvpt_attendance_url_drops_configured_file_path(monkeypatch):
+    """AGSVPT 的签到地址同样按站点主域拼接，站点地址带文件时不重复追加路径。"""
+    seen = []
+    monkeypatch.setattr(AGSVPT, "_get", lambda self, url, *args, **kwargs: (seen.append(url), "")[1])
+    assert AGSVPT().signin(site_info(url="https://pt.agsvpt.cn/index.php"))[0] is False
+    assert seen == ["https://pt.agsvpt.cn/attendance.php"]
+
+
+@pytest.mark.parametrize("handler", [AGSVPT, MTorrent, PTerClub])
+def test_site_match_tolerates_missing_url(handler):
+    """站点地址缺失时只应判不匹配，不能因解析异常污染站点处理器加载。"""
+    assert handler.match(None) is False
+    assert handler.match("") is False

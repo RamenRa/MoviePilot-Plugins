@@ -7,7 +7,7 @@ from typing import Optional, Tuple
 from ruamel.yaml import CommentedMap
 
 from app.sdk.config import settings
-from app.plugins.autosignin.sites import _ISiteSigninHandler
+from app.plugins.autosignin.sites import _ISiteSigninHandler, match_site_label
 from app.sdk.network import RequestUtils
 from app.sdk.utilities import StringUtils
 
@@ -21,6 +21,8 @@ class MTorrent(_ISiteSigninHandler):
     site_url = "m-team"
     # 签到接口本身完成登录保号，失败后不再用同一接口做登录回退。
     signin_is_login = True
+    # 更新访问时间需要浏览器 Token，仅配置 API Key 时由宿主资料接口确认访问。
+    signin_session_field = "token"
 
     # updateLastBrowse 是前端 Web API：请求体必须携带毫秒时间戳和 HMAC-SHA1 签名，
     # Authorization 使用浏览器登录态 JWT（localStorage.auth），对应站点配置的 Token 字段。
@@ -33,11 +35,11 @@ class MTorrent(_ISiteSigninHandler):
     @classmethod
     def match(cls, url: str) -> bool:
         """
-        根据站点Url判断是否匹配当前站点签到类，大部分情况使用默认实现即可
+        按域名标签匹配，兼容 kp/xp 等子域与站点使用的多个顶级域
         :param url: 站点Url
         :return: 是否匹配，如匹配则会调用该类的signin方法
         """
-        return True if cls.site_url in url.split(".") else False
+        return match_site_label(url, cls.site_url)
 
     def signin(self, site_info: CommentedMap) -> Tuple[bool, str]:
         """

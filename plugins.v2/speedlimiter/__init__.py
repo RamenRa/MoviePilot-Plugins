@@ -1,4 +1,11 @@
 import ipaddress
+import math
+import os
+import selectors
+import stat
+import subprocess
+import threading
+import time
 from datetime import datetime, timezone
 from typing import List, Tuple, Dict, Any, Optional
 
@@ -22,7 +29,7 @@ class SpeedLimiter(_PluginBase):
     # 插件图标
     plugin_icon = "Librespeed_A.png"
     # 插件版本
-    plugin_version = "2.2"
+    plugin_version = "2.3.3"
     # 插件作者
     plugin_author = "Shurelol"
     # 作者主页
@@ -56,12 +63,79 @@ class SpeedLimiter(_PluginBase):
     _current_state = ""
     _exclude_path = ""
 
+    def __init__(self):
+        """隔离实例状态，串行处理轮询、Webhook 和停用。"""
+        super().__init__()
+        self._lock = threading.RLock()
+        self._original = {}
+        self._applied = {}
+        self._last_playing = None
+        self._playback_started = None
+        self._session_positions = {}
+        self._recovering = False
+        self._last_raise = 0
+        self._recovery_step = 256
+        self._unlimited_ips = {}
+        self._downloader = []
+        self._caps = {}
+        self._allocation_mode = "ratio"
+        self._headroom = 0
+        self._overhead = 1.25
+        self._recovery_delay = 30
+        self._stopping = False
+        self._segment_prediction = False
+        self._media_paths = ""
+        self._probe_cache = {}
+        self._probe_pending = False
+        self._probe_generation = 0
+        self._probe_cancel = threading.Event()
+        self._probe_process_lock = threading.Lock()
+        self._probe_process = None
+        self._probe_checked = {}
+        self._probe_signatures = {}
+        self._budget_log = None
+
     def init_plugin(self, config: dict = None):
-        """读取插件配置并初始化限速状态。"""
+        """串行更新配置，保留未恢复的快照供失败重试。"""
+        with self._lock:
+            self._configure(config)
+
+    def _configure(self, config: dict = None):
+        """读取限速和分配设置。"""
+        self._original = self._original or self.get_data("original_limits") or {}
+        self._applied = self._applied or self.get_data("applied_limits") or {}
+        self._downloader = list(dict.fromkeys(self._downloader + list(self._original)))
+        self.stop_service()
+        self._stopping = False
+        self._probe_cancel = threading.Event()
+        self._caps = {}
+        config = config or {}
+        self._segment_prediction = bool(config.get("segment_prediction"))
+        self._media_paths = config.get("media_paths") or ""
+        self._enabled = bool(config.get("enabled"))
+        self._allocation_mode = config.get("allocation_mode") or "ratio"
+        self._interval = max(3, int(config.get("interval") or 60))
+        self._headroom = max(0, float(config.get("headroom") or 0)) * 1000000
+        self._overhead = max(1, float(config.get("overhead") or 1.25))
+        self._recovery_delay = max(0, int(config.get("recovery_delay", 30)))
+        self._recovery_step = max(1, min(4096, int(config.get("recovery_step") or 256)))
+        for line in (config.get("downloader_limits") or "").splitlines():
+            if not line.strip():
+                continue
+            name, sep, raw = line.rpartition("=")
+            try:
+                value = float(raw) if sep else -1
+            except ValueError:
+                value = -1
+            if not name.strip() or not math.isfinite(value) or value < 1:
+                self._enabled = False
+                logger.error("下载器上传上限格式错误，应为 名称=KB/s，且不小于1")
+                return
+            self._caps[name.strip()] = value
 
         # 读取配置
         if config:
-            self._enabled = config.get("enabled")
+            self._enabled = bool(config.get("enabled"))
             self._notify = config.get("notify")
             self._play_up_speed = float(config.get("play_up_speed")) if config.get("play_up_speed") else 0
             self._play_down_speed = float(config.get("play_down_speed")) if config.get("play_down_speed") else 0
@@ -92,6 +166,10 @@ class SpeedLimiter(_PluginBase):
             self._unlimited_ips["ipv6"] = config.get("ipv6") or ""
 
             self._downloader = config.get("downloader") or []
+            if set(self._caps) - set(self._downloader):
+                self._enabled = False
+                logger.error("上传上限中有未选择的下载器")
+            self._limit_enabled = self._limit_enabled or bool(self._caps)
 
     def get_state(self) -> bool:
         """返回插件是否已启用。"""
@@ -382,8 +460,17 @@ class SpeedLimiter(_PluginBase):
                     }
                 ]
             }
-        ], {
+        ] + self._allocation_form(), {
             "enabled": False,
+            "recovery_step": 256,
+            "segment_prediction": False,
+            "media_paths": "",
+            "allocation_mode": "ratio",
+            "downloader_limits": "",
+            "interval": 60,
+            "headroom": 0,
+            "overhead": 1.25,
+            "recovery_delay": 30,
             "notify": True,
             "downloader": [],
             "play_up_speed": None,
@@ -396,6 +483,28 @@ class SpeedLimiter(_PluginBase):
             "ipv6": "",
             "exclude_path": ""
         }
+
+    @staticmethod
+    def _allocation_form() -> list:
+        """追加带宽分配和恢复设置，沿用插件表单组件。"""
+        fields = [
+            ("VSelect", "allocation_mode", "分配方式", {"items": [
+                {"title": "按比例", "value": "ratio"},
+                {"title": "按下载器顺序", "value": "priority"}]}),
+            ("VTextField", "interval", "检查间隔（秒）", {"type": "number", "min": 3}),
+            ("VTextField", "headroom", "预留带宽（Mbps）", {"type": "number", "min": 0}),
+            ("VTextField", "overhead", "播放带宽系数", {"type": "number", "min": 1, "step": .05}),
+            ("VSwitch", "segment_prediction", "按播放片段预留", {}),
+            ("VTextarea", "media_paths", "媒体路径映射", {"placeholder": "媒体服务器路径=MP路径", "rows": 2}),
+            ("VTextField", "recovery_step", "每次恢复上传（KB/s）", {"type": "number", "min": 1, "max": 4096}),
+            ("VTextField", "recovery_delay", "停止后等待（秒）", {"type": "number", "min": 0}),
+            ("VTextarea", "downloader_limits", "下载器上传上限（KB/s）", {
+                "placeholder": "下载器名称=3000", "rows": 2}),
+        ]
+        return [{"component": "VRow", "content": [
+            {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [
+                {"component": component, "props": {"model": model, "label": label, **props}}]}
+            for component, model, label, props in fields]}]
 
     def get_page(self) -> List[dict]:
         """返回插件详情页；当前插件未提供详情页。"""
@@ -430,6 +539,16 @@ class SpeedLimiter(_PluginBase):
 
     @eventmanager.register(EventType.WebhookMessage)
     def check_playing_sessions(self, event: Event = None):
+        """避免轮询和 Webhook 同时写入不同的限速。"""
+        if not self._lock.acquire(blocking=False):
+            return
+        try:
+            if not self._stopping:
+                self._check_playing_sessions(event)
+        finally:
+            self._lock.release()
+
+    def _check_playing_sessions(self, event: Event = None):
         """
         检查播放会话；Webhook 仅用于加速触发，定时轮询始终作为兼容兜底。
         """
@@ -445,7 +564,8 @@ class SpeedLimiter(_PluginBase):
                 "media.play",
                 "media.stop",
                 "PlaybackStop",
-                "playback.stop"
+                "playback.stop", "playback.pause", "playback.unpause",
+                "PlaybackPause", "PlaybackUnpause", "media.pause", "media.resume"
             ]:
                 return
         # 播放状态与比特率必须分开统计，避免 Jellyfin 未返回比特率时误判为未播放。
@@ -462,7 +582,9 @@ class SpeedLimiter(_PluginBase):
                 req_url = "[HOST]emby/Sessions?api_key=[APIKEY]"
                 try:
                     res = service.instance.get_data(req_url)
-                    if res and res.status_code == 200:
+                    if not res or res.status_code != 200:
+                        return
+                    if res.status_code == 200:
                         sessions = res.json()
                         for session in sessions:
                             if session.get("NowPlayingItem") and not session.get("PlayState", {}).get("IsPaused"):
@@ -471,7 +593,7 @@ class SpeedLimiter(_PluginBase):
 
                 except Exception as e:
                     logger.error(f"获取Emby播放会话失败：{str(e)}")
-                    continue
+                    return
                 # 计算有效比特率
                 for session in playing_sessions:
                     # 设置了不限速范围则判断session ip是否在不限速范围内
@@ -479,28 +601,33 @@ class SpeedLimiter(_PluginBase):
                         if not self.__allow_access(self._unlimited_ips, session.get("RemoteEndPoint")) \
                                 and session.get("NowPlayingItem", {}).get("MediaType") == "Video":
                             has_remote_playback = True
-                            total_bit_rate += int(session.get("NowPlayingItem", {}).get("Bitrate") or 0)
+                            self._note_playback(server, session)
+                            total_bit_rate += self._playback_bitrate(session) or self._bandwidth
                     # 未设置不限速范围，则默认不限速内网ip
                     elif not IpUtils.is_private_ip(session.get("RemoteEndPoint")) \
                             and session.get("NowPlayingItem", {}).get("MediaType") == "Video":
                         has_remote_playback = True
-                        total_bit_rate += int(session.get("NowPlayingItem", {}).get("Bitrate") or 0)
+                        self._note_playback(server, session)
+                        total_bit_rate += self._playback_bitrate(session) or self._bandwidth
             elif service.type == "jellyfin":
                 req_url = (f"[HOST]Sessions?api_key=[APIKEY]&"
                            f"activeWithinSeconds={self._jellyfin_session_timeout}")
                 try:
                     res = service.instance.get_data(req_url)
-                    if res and res.status_code == 200:
+                    if not res or res.status_code != 200:
+                        return
+                    if res.status_code == 200:
                         sessions = self.__extract_jellyfin_sessions(res.json())
                         for session in sessions:
                             bit_rate = self.__jellyfin_session_bitrate(session)
                             if bit_rate is None:
                                 continue
                             has_remote_playback = True
-                            total_bit_rate += bit_rate
+                            self._note_playback(server, session)
+                            total_bit_rate += bit_rate or self._bandwidth
                 except Exception as e:
                     logger.error(f"获取Jellyfin播放会话失败：{str(e)}")
-                    continue
+                    return
             elif service.type == "plex":
                 _plex = service.instance.get_plex()
                 if _plex:
@@ -519,14 +646,22 @@ class SpeedLimiter(_PluginBase):
                             if not self.__allow_access(self._unlimited_ips, session.get("address")) \
                                     and session.get("type") == "Video":
                                 has_remote_playback = True
-                                total_bit_rate += int(session.get("bitrate") or 0)
+                                total_bit_rate += int(session.get("bitrate") or 0) * 1000
                         # 未设置不限速范围，则默认不限速内网ip
                         elif not IpUtils.is_private_ip(session.get("address")) \
                                 and session.get("type") == "Video":
                             has_remote_playback = True
-                            total_bit_rate += int(session.get("bitrate") or 0)
+                            total_bit_rate += int(session.get("bitrate") or 0) * 1000
 
+        now = time.monotonic()
         if has_remote_playback:
+            if self._last_playing is None or now - self._last_playing > self._recovery_delay + self._interval:
+                self._playback_started = now
+            self._last_playing = now
+            self._recovering = True
+            # 刚开播或缺少码率时先让出带宽，避免缓存不足反过来低估需求。
+            if self._auto_limit and (not total_bit_rate or now - self._playback_started < 15):
+                total_bit_rate = max(total_bit_rate, self._bandwidth)
             logger.debug(f"外网播放总比特率：{total_bit_rate}")
             # 开启智能限速计算上传限速
             if self._auto_limit:
@@ -538,9 +673,211 @@ class SpeedLimiter(_PluginBase):
             self.__set_limiter(limit_type="播放", upload_limit=play_up_speed,
                                download_limit=self._play_down_speed)
         else:
-            # 当前没有播放，取消限速
+            if self._last_playing is not None and now - self._last_playing < self._recovery_delay:
+                return
+            # 暂停或换集保留限速一段时间，再逐步恢复。
             self.__set_limiter(limit_type="未播放", upload_limit=self._noplay_up_speed,
                                download_limit=self._noplay_down_speed)
+
+    @staticmethod
+    def segment_rate(buckets: list, offset: float) -> float:
+        """按未来一分钟内的30秒窗口预留，覆盖片段峰值。"""
+        start = max(0, int(offset))
+        if start + 60 > len(buckets):
+            return 0
+        return max(sum(buckets[i:i + 30]) * 8 / 30
+                   for i in range(start, start + 31))
+
+    def _mapped_media_path(self, path: str) -> Optional[str]:
+        if not isinstance(path, str) or not os.path.isabs(path):
+            return None
+        mappings = []
+        for line in self._media_paths.splitlines():
+            source, sep, target = line.partition("=")
+            if sep and os.path.isabs(source.strip()) and os.path.isabs(target.strip()):
+                mappings.append((source.strip().rstrip("/"), target.strip().rstrip("/")))
+        for source, target in sorted(mappings, key=lambda row: len(row[0]), reverse=True):
+            if path == source or path.startswith(source + "/"):
+                return target + path[len(source):]
+        return path
+
+    def _read_probe(self, command: list, consume, cancel, deadline=None):
+        """逐行处理输出，限制时间、输出量，并允许停用时中止。"""
+        with self._probe_process_lock:
+            if cancel.is_set():
+                raise ValueError("探测已取消")
+            process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            self._probe_process = process
+        deadline = deadline or time.monotonic() + 20
+        pending = b""
+        received = 0
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(process.stdout, selectors.EVENT_READ)
+                while True:
+                    if cancel.is_set():
+                        raise ValueError("探测已取消")
+                    if time.monotonic() >= deadline:
+                        raise subprocess.TimeoutExpired(command[0], 20)
+                    if not selector.select(.25):
+                        continue
+                    chunk = os.read(process.stdout.fileno(), 65536)
+                    if not chunk:
+                        if pending:
+                            consume(pending.decode("utf-8", errors="replace"))
+                        break
+                    received += len(chunk)
+                    if received > 16 * 1024 * 1024:
+                        raise ValueError("探测输出超过16MiB")
+                    pending += chunk
+                    lines = pending.split(b"\n")
+                    pending = lines.pop()
+                    if len(pending) > 65536:
+                        raise ValueError("探测输出行过长")
+                    for line in lines:
+                        consume(line.decode("utf-8", errors="replace"))
+            if process.wait(timeout=1):
+                raise ValueError("ffprobe探测失败")
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=1)
+            process.stdout.close()
+            with self._probe_process_lock:
+                if self._probe_process is process:
+                    self._probe_process = None
+
+    def _probe_segment(self, path: str, start: int, duration: float, cancel=None) -> list:
+        """读取本地文件压缩包，统一到播放器使用的相对时间轴。"""
+        cancel = cancel or self._probe_cancel
+        deadline = time.monotonic() + 20
+        origin = []
+        self._read_probe([
+            "ffprobe", "-v", "error", "-protocol_whitelist", "file",
+            "-show_entries", "format=start_time", "-of", "default=nw=1:nk=1", path,
+        ], origin.append, cancel, deadline)
+        timestamp_origin = float(origin[0])
+        if not math.isfinite(timestamp_origin):
+            raise ValueError("媒体起始时间无效")
+        buckets = [0] * 120
+        first_timestamp = float("inf")
+        last_timestamp = float("-inf")
+
+        def packet(line):
+            nonlocal first_timestamp, last_timestamp
+            values = dict(part.split("=", 1) for part in line.split("|") if "=" in part)
+            try:
+                timestamp = float(values["pts_time"]) - timestamp_origin
+                size = int(values["size"])
+                index = math.floor(timestamp - start)
+                if 0 <= index < 120 and size >= 0:
+                    buckets[index] += size
+                    first_timestamp = min(first_timestamp, timestamp)
+                    last_timestamp = max(last_timestamp, timestamp)
+            except (KeyError, ValueError, OverflowError):
+                return
+
+        self._read_probe([
+            "ffprobe", "-v", "error", "-protocol_whitelist", "file",
+            "-read_intervals", f"{start + timestamp_origin}%+120",
+            "-show_packets", "-show_entries", "packet=pts_time,size",
+            "-of", "compact=p=0:nk=0", path,
+        ], packet, cancel, deadline)
+        if not math.isfinite(last_timestamp) or first_timestamp > start + 2:
+            raise ValueError("片段起始数据不完整")
+        covered = min(120, math.floor(last_timestamp - start) + 1)
+        if duration <= start + covered:
+            covered = 120
+        return buckets[:covered]
+
+    def _playback_bitrate(self, session: dict) -> float:
+        item = session.get("NowPlayingItem") or {}
+        fallback = self.__get_jellyfin_bitrate(session, item)
+        state = session.get("PlayState") or {}
+        # 转码、未知传输方式和不可读文件沿用媒体服务器码率。
+        if (not self._segment_prediction or not self._auto_limit
+                or session.get("TranscodingInfo")
+                or state.get("PlayMethod") not in ("DirectPlay", "DirectStream")):
+            return fallback
+        try:
+            position = float(state["PositionTicks"]) / 10000000
+            duration = float(item.get("RunTimeTicks") or 0) / 10000000
+            path = self._mapped_media_path(item.get("Path"))
+            if (not path or not math.isfinite(position) or not math.isfinite(duration)
+                    or position < 0 or duration <= 0):
+                return fallback
+            start = int(position // 30) * 30
+            key = (path, start)
+            cached = self._probe_cache.get(key)
+            estimate = fallback
+            # 新区间尚未扫描完时，复用仍覆盖未来一分钟的相邻区间。
+            candidates = sorted((k for k in self._probe_cache
+                                 if k[0] == path and k[1] <= position),
+                                key=lambda k: k[1], reverse=True)
+            for candidate in candidates:
+                rate = self.segment_rate(self._probe_cache[candidate], position - candidate[1])
+                if rate:
+                    estimate = rate * 1.15 / self._overhead
+                    break
+            fresh = time.monotonic() - self._probe_checked.get(key, 0) < 30
+            if (cached is not None and fresh) or self._probe_pending:
+                return estimate
+            self._probe_pending = True
+            generation = self._probe_generation
+            cancel = self._probe_cancel
+            def probe():
+                signature = None
+                try:
+                    info = os.stat(path)
+                    if not stat.S_ISREG(info.st_mode) or cancel.is_set():
+                        raise ValueError("媒体文件不可读")
+                    signature = (info.st_size, info.st_mtime_ns)
+                    buckets = self._probe_segment(path, start, duration, cancel)
+                except (OSError, ValueError, IndexError, subprocess.SubprocessError) as error:
+                    logger.info(f"片段探测回退，位置{start}秒：{type(error).__name__}")
+                    buckets = []
+                with self._lock:
+                    if generation != self._probe_generation:
+                        return
+                    self._probe_pending = False
+                    if self._probe_signatures.get(path) != signature:
+                        for old in list(self._probe_cache):
+                            if old[0] == path:
+                                self._probe_cache.pop(old)
+                                self._probe_checked.pop(old, None)
+                    self._probe_signatures[path] = signature
+                    self._probe_cache[key] = buckets
+                    self._probe_checked[key] = time.monotonic()
+                    if buckets:
+                        logger.info(f"片段探测完成，位置{start}秒，预计码率{self.segment_rate(buckets, 0) / 1000000:.1f}Mbps")
+                    while len(self._probe_cache) > 32:
+                        old = next(iter(self._probe_cache))
+                        self._probe_cache.pop(old)
+                        self._probe_checked.pop(old, None)
+                    self._probe_signatures = {k[0]: self._probe_signatures.get(k[0]) for k in self._probe_cache}
+            threading.Thread(target=probe, name="playback-bitrate", daemon=True).start()
+            return estimate
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return fallback
+
+    def _note_playback(self, server: str, session: dict):
+        """新会话、恢复播放或明显跳转时重新预留缓存带宽。"""
+        state = self.__get_compatible_value(session, "PlayState", "playState") or {}
+        item = self.__get_compatible_value(session, "NowPlayingItem", "nowPlayingItem") or {}
+        key = (server, session.get("Id") or session.get("DeviceId") or session.get("RemoteEndPoint"),
+               item.get("Id") or item.get("Path"))
+        position = self.__get_compatible_value(state, "PositionTicks", "positionTicks")
+        now = time.monotonic()
+        previous = self._session_positions.get(key)
+        if position is not None:
+            position = float(position) / 10000000
+        if (previous is None or now - previous[0] > self._interval * 2.5
+                or (position is not None and previous[1] is not None
+                    and abs(position - previous[1] - (now - previous[0])) > 10)):
+            self._playback_started = now
+        self._session_positions[key] = (now, position)
+        self._session_positions = {k: v for k, v in self._session_positions.items() if now - v[0] < 300}
 
     @staticmethod
     def __get_compatible_value(data: dict, *keys: str) -> Any:
@@ -753,91 +1090,173 @@ class SpeedLimiter(_PluginBase):
         return False
     
     def __calc_limit(self, total_bit_rate: float) -> float:
-        """
-        计算智能上传限速
-        """
-        if not self._bandwidth or total_bit_rate > self._bandwidth:
-            return 10
-        return round((self._bandwidth - total_bit_rate) / 8 / 1024, 2)
+        """扣除播放预算及预留带宽，返回 KiB/s；零预算也不能写成不限速。"""
+        demand = total_bit_rate * self._overhead
+        budget = max(0, (self._bandwidth - demand - self._headroom) / 8192)
+        stamp = (round(demand / 1000000), round(budget / 256))
+        if stamp != self._budget_log:
+            logger.info(f"播放预留{demand / 1000000:.1f}Mbps，下载器可用上传{budget:.0f}KiB/s")
+            self._budget_log = stamp
+        return budget
+
+    @staticmethod
+    def allocate_uploads(budget: float, ceilings: list, weights: list = None, priority: bool = False) -> list:
+        """在字节预算内分配额度；按顺序时先满足靠前的下载器。"""
+        if not ceilings:
+            return []
+        # 每个下载器至少1字节/s；调用方负责转换到其最小有效单位。
+        floors = [min(10240, cap) for cap in ceilings]
+        if budget < sum(floors):
+            floors = [min(1024, cap) for cap in ceilings]
+        remaining = max(0, budget - sum(floors))
+        result = list(floors)
+        if priority:
+            for i, cap in enumerate(ceilings):
+                extra = min(remaining, cap - result[i])
+                result[i] += extra
+                remaining -= extra
+            return result
+        weights = weights or [1] * len(ceilings)
+        result = [0] * len(ceilings)
+        active = set(range(len(ceilings)))
+        remaining = max(budget, sum(floors))
+        while active:
+            total = sum(weights[i] for i in active)
+            shares = {i: remaining * weights[i] / total for i in active}
+            fixed = {i: min(ceilings[i], max(floors[i], shares[i])) for i in active
+                     if shares[i] < floors[i] or shares[i] >= ceilings[i]}
+            if not fixed:
+                for i, value in shares.items():
+                    result[i] = value
+                break
+            for i, value in fixed.items():
+                result[i] = value
+                remaining -= value
+                active.remove(i)
+        return result
+
+    @staticmethod
+    def _read_limits(service) -> dict:
+        """读取实际启用的限速，失败时抛错，不将失败解释为不限速。"""
+        if service.type == "qbittorrent":
+            transfer = service.instance.qbc.transfer
+            down, up = transfer.download_limit, transfer.upload_limit
+            unit = 1024
+        elif service.type == "transmission":
+            session = service.instance.trc.get_session()
+            down = session.speed_limit_down if session.speed_limit_down_enabled else 0
+            up = session.speed_limit_up if session.speed_limit_up_enabled else 0
+            unit = 1000
+        else:
+            raise ValueError("不支持的下载器")
+        if down is None or up is None or min(down, up) < 0:
+            raise ValueError("下载器未返回有效限速")
+        # qB 原生单位是字节/s；TR 原生单位是十进制 KB/s。
+        return {"download": down / 1024 if unit == 1024 else down,
+                "upload": up / 1024 if unit == 1024 else up}
+
+    @staticmethod
+    def _write_limits(service, down: float, up: float):
+        """按下载器原生单位写入，再读回确认；下载参数为空时保持原值。"""
+        if service.type == "qbittorrent":
+            service.instance.qbc.transfer.upload_limit = int(up * 1024)
+            if down is not None:
+                service.instance.qbc.transfer.download_limit = int(down * 1024)
+        else:
+            args = {"speed_limit_up": int(up), "speed_limit_up_enabled": bool(up)}
+            if down is not None:
+                args.update(speed_limit_down=int(down), speed_limit_down_enabled=bool(down))
+            service.instance.trc.set_session(**args)
+        actual = SpeedLimiter._read_limits(service)
+        if abs(actual["upload"] - up) > 1 or (down is not None and abs(actual["download"] - down) > 1):
+            raise RuntimeError("下载器未应用限速")
+        return actual
 
     def __set_limiter(self, limit_type: str, upload_limit: float, download_limit: float):
-        """
-        设置限速
-        """
-        if not self.service_infos:
+        """保留各下载器上限，逐个确认写入；失败项留待下轮重试。"""
+        services = self.service_infos or {}
+        names = [name for name in self._downloader if name in services]
+        if not names:
             return
-        state = f"U:{upload_limit},D:{download_limit}"
-        if self._current_state == state:
-            # 限速状态没有改变
+        ceilings, units, valid = [], [], []
+        for name in names:
+            service = services[name]
+            try:
+                actual = self._read_limits(service)
+                if name not in self._original:
+                    original = {**self._original, name: actual}
+                    self.save_data("original_limits", original)
+                    self._original = original
+                cap = self._caps.get(name, self._original[name]["upload"] or self._noplay_up_speed)
+                unit = 1000 if service.type == "transmission" else 1024
+                # 没有原始上限时以本轮总预算作为该下载器的上限。
+                ceilings.append(cap * unit if cap else max(upload_limit * 1024, 1024))
+                units.append(unit)
+                valid.append(name)
+            except Exception:
+                logger.warning(f"读取下载器 {name} 限速失败，保持当前设置")
+        if not valid:
             return
+        if len(valid) != len(self._downloader):
+            logger.warning("下载器状态不完整，暂不重新分配带宽")
+            return
+        if self._auto_limit and limit_type == "播放":
+            weights = None
+            if self._allocation_ratio and self._allocation_mode != "priority":
+                try:
+                    ratios = [int(x) for x in self._allocation_ratio.split(":")]
+                    if len(ratios) != len(self._downloader) or min(ratios) <= 0:
+                        raise ValueError()
+                    weights = [ratios[self._downloader.index(name)] for name in valid]
+                except ValueError:
+                    logger.error("分配比例与下载器数量不匹配")
+                    return
+            targets = self.allocate_uploads(upload_limit * 1024, ceilings, weights,
+                                            self._allocation_mode == "priority")
         else:
-            self._current_state = state
-            
-        try:
-            cnt = 0
-            for download in self._downloader:
-                service = self.service_infos.get(download)
-                if self._auto_limit and limit_type == "播放":
-                    # 开启了播放智能限速
-                    if len(self._downloader) == 1:
-                        # 只有一个下载器
-                        upload_limit = int(upload_limit)
-                    else:
-                        # 多个下载器
-                        if not self._allocation_ratio:
-                            # 平均
-                            upload_limit = int(upload_limit / len(self._downloader))
-                        else:
-                            # 按比例
-                            allocation_count = sum([int(i) for i in self._allocation_ratio.split(":")])
-                            upload_limit = int(upload_limit * int(self._allocation_ratio.split(":")[cnt]) / allocation_count)
-                            cnt += 1
-                if upload_limit:
-                    text = f"上传：{upload_limit} KB/s"
+            targets = []
+            for name, cap, unit in zip(valid, ceilings, units):
+                if limit_type == "未播放":
+                    value = self._caps.get(name, upload_limit or self._original[name]["upload"])
                 else:
-                    text = f"上传：未限速"
-                if download_limit:
-                    text = f"{text}\n下载：{download_limit} KB/s"
-                else:
-                    text = f"{text}\n下载：未限速"
-                if service.type == 'qbittorrent':
-                    service.instance.set_speed_limit(download_limit=download_limit, upload_limit=upload_limit)
-                    # 发送通知
-                    if self._notify:
-                        title = "【播放限速】"
-                        if upload_limit or download_limit:
-                            subtitle = f"Qbittorrent 开始{limit_type}限速"
-                            self.post_message(
-                                mtype=NotificationType.MediaServer,
-                                title=title,
-                                text=f"{subtitle}\n{text}"
-                            )
-                        else:
-                            self.post_message(
-                                mtype=NotificationType.MediaServer,
-                                title=title,
-                                text=f"Qbittorrent 已取消限速"
-                            )
-                else:
-                    service.instance.set_speed_limit(download_limit=download_limit, upload_limit=upload_limit)
-                    # 发送通知
-                    if self._notify:
-                        title = "【播放限速】"
-                        if upload_limit or download_limit:
-                            subtitle = f"Transmission 开始{limit_type}限速"
-                            self.post_message(
-                                mtype=NotificationType.MediaServer,
-                                title=title,
-                                text=f"{subtitle}\n{text}"
-                            )
-                        else:
-                            self.post_message(
-                                mtype=NotificationType.MediaServer,
-                                title=title,
-                                text=f"Transmission 已取消限速"
-                            )
-        except Exception as e:
-            logger.error(f"设置限速失败：{str(e)}")
+                    value = min(upload_limit, cap / unit) if upload_limit else self._caps.get(name, self._original[name]["upload"])
+                targets.append(value * unit)
+        can_raise = time.monotonic() - self._last_raise >= self._interval * .9
+        raised = False
+        all_restored = True
+        for name, target, unit in zip(valid, targets, units):
+            service = services[name]
+            up = int(target / unit)
+            if limit_type == "播放" and self._auto_limit:
+                up = max(1, up)  # 0 在两个下载器中都表示不限速。
+            previous = self._applied.get(name)
+            if previous and self._recovering and previous["upload"] > 0 and (up == 0 or up > previous["upload"]):
+                unlimited = up == 0
+                ceiling = up or self._bandwidth / 8 / unit
+                next_up = min(ceiling, previous["upload"] + self._recovery_step) if can_raise else previous["upload"]
+                up = 0 if unlimited and next_up >= ceiling else int(next_up)
+                raised |= up == 0 or up > previous["upload"]
+            all_restored &= int(target / unit) == up
+            # 未配置下载限速时保留现有下载设置。
+            down = download_limit if download_limit else None
+            desired = {"upload": up, "download": down}
+            try:
+                actual = self._read_limits(service)
+                if abs(actual["upload"] - up) < 1 and (down is None or abs(actual["download"] - down) < 1):
+                    continue
+                self._applied[name] = desired
+                self.save_data("applied_limits", self._applied)
+                self._write_limits(service, down, up)
+                logger.info(f"{name} {limit_type}上传限速：{up} KB/s")
+                if self._notify:
+                    self.post_message(mtype=NotificationType.MediaServer, title="【播放限速】",
+                                      text=f"{name} 上传：{up} KB/s")
+            except Exception:
+                logger.warning(f"设置下载器 {name} 限速失败，下轮重试")
+        if raised:
+            self._last_raise = time.monotonic()
+        if limit_type == "未播放" and all_restored:
+            self._recovering = False
 
     @staticmethod
     def __allow_access(allow_ips: dict, ip: str) -> bool:
@@ -880,5 +1299,36 @@ class SpeedLimiter(_PluginBase):
         return False
 
     def stop_service(self):
-        """停止插件服务；当前没有需要主动释放的资源。"""
-        pass
+        """恢复本插件修改的限速；保留失败项，供重载后继续恢复。"""
+        with self._lock:
+            self._stopping = True
+            self._probe_cancel.set()
+            with self._probe_process_lock:
+                process = self._probe_process
+                if process is not None and process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=1)
+            self._probe_generation += 1
+            self._probe_pending = False
+            self._probe_cache.clear()
+            self._probe_checked.clear()
+            self._probe_signatures.clear()
+            services = self.service_infos if self._downloader else {}
+            for name in list(self._original):
+                if name not in (services or {}):
+                    continue
+                try:
+                    actual = self._read_limits(services[name])
+                    applied = self._applied.get(name)
+                    original = self._original[name]
+                    # 不覆盖用户在插件之外修改的设置。
+                    if applied and abs(actual["upload"] - applied["upload"]) < 1:
+                        down = original["download"] if (applied.get("download") is not None
+                                and abs(actual["download"] - applied["download"]) < 1) else None
+                        self._write_limits(services[name], down, original["upload"])
+                    self._original.pop(name)
+                    self._applied.pop(name, None)
+                except Exception:
+                    logger.warning(f"恢复下载器 {name} 限速失败，保留恢复记录")
+            self.save_data("original_limits", self._original)
+            self.save_data("applied_limits", self._applied)

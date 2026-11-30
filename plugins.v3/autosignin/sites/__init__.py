@@ -2,6 +2,7 @@
 import re
 from abc import ABCMeta, abstractmethod
 from typing import Tuple
+from urllib.parse import urlsplit
 
 import chardet
 from lxml import etree
@@ -15,6 +16,27 @@ from app.sdk.network import RequestUtils
 from app.sdk.utilities import StringUtils
 
 
+def _site_host(url: str) -> str:
+    """取小写主机名，忽略协议、端口与末尾点。"""
+    if not url:
+        return ""
+    return (urlsplit(url if "//" in url else f"//{url}").hostname or "").rstrip(".").lower()
+
+
+def match_site_domain(url: str, *domains: str) -> bool:
+    """按域名匹配站点：忽略 www 与子域前缀，用于同一站点的多个主域。"""
+    host = _site_host(url)
+    host = host[4:] if host.startswith("www.") else host
+    return bool(host) and any(host == domain or host.endswith("." + domain)
+                              for domain in domains if domain)
+
+
+def match_site_label(url: str, label: str) -> bool:
+    """按域名标签匹配，覆盖同一站点的多个顶级域（m-team.cc / m-team.io）。"""
+    parts = _site_host(url).split(".")
+    return bool(label) and label in parts and len(parts) - parts.index(label) <= 2
+
+
 class _ISiteSigninHandler(metaclass=ABCMeta):
     """
     实现站点签到的基类，所有站点签到类都需要继承此类，并实现match和signin方法
@@ -24,6 +46,10 @@ class _ISiteSigninHandler(metaclass=ABCMeta):
     site_url = ""
     # 签到入口若已经执行登录保号，失败后不能再调用相同接口作为登录回退。
     signin_is_login: bool = False
+    # 旧签到所需的会话字段，配置 API Key 后可由宿主完成独立登录检测。
+    signin_session_field: str = ""
+    # 发言区等区域会引用含“签到失败”字样的站点公告原文，凭据明确的处理器可让当天完成提示优先。
+    positive_evidence_wins: bool = False
 
     @abstractmethod
     def match(self, url: str) -> bool:
@@ -95,19 +121,21 @@ class _ISiteSigninHandler(metaclass=ABCMeta):
                     return res.text
             return ""
 
-    @staticmethod
-    def sign_in_result(html_res: str, regexs: list) -> bool:
+    @classmethod
+    def sign_in_result(cls, html_res: str, regexs: list) -> bool:
         """
         仅匹配可见页面中的签到结果，脚本和隐藏模板里的文案不代表已执行。
         """
         html_text = re.sub(r"#\d+", "", re.sub(r"\d+px", "", visible_html(html_res)))
         document = etree.HTML(html_text)
         text = "".join(document.itertext()) if document is not None else ""
+        # 纯文案只查正文，不能命中 onclick/title 等属性里的成功提示。
+        signed = any(
+            re.search(str(regex), html_text if "<" in regex or "value=" in regex else text)
+            for regex in regexs
+        )
+        if cls.positive_evidence_wins:
+            return signed
         if re.search(r"(?:签到|簽到)(?:失败|失敗|未成功)|(?:未|没有|沒有)(?:签到|簽到)成功", text):
             return False
-        for regex in regexs:
-            # 纯文案只查正文，不能命中 onclick/title 等属性里的成功提示。
-            target = html_text if "<" in regex or "value=" in regex else text
-            if re.search(str(regex), target):
-                return True
-        return False
+        return signed
