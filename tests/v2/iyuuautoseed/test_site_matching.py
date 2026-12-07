@@ -1,6 +1,7 @@
 """IYUU 站点解析和辅种下载入口的回归测试。"""
 
 import hashlib
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -31,6 +32,22 @@ def reseed(monkeypatch):
     plugin._recheck_torrents = {}
     plugin._success_caches = {}
     plugin._api_bases = {}
+    plugin._site_cooldown = {}
+    plugin._site_healthy = {}
+    plugin._site_probe_note = {}
+    plugin._site_down = set()
+    plugin._site_down_reason = {}
+    plugin._site_ok = set()
+    plugin._site_fail_streak = {}
+    plugin._site_fail_rounds = {}
+    plugin._site_hold_until = {}
+    plugin._site_round_counts = {}
+    plugin._site_round_limit = 100
+    plugin._credential_sites = set()
+    plugin._error_caches = {}
+    plugin._permanent_error_caches = {}
+    plugin._failure_reasons = {}
+    plugin._site_fail_counts = {}
     seed = {"sid": 3, "torrent_id": 42, "info_hash": SEED_HASH}
     service = SimpleNamespace(name="TR", type="transmission", instance=Mock())
     service.instance.get_torrents.return_value = ([], None)
@@ -112,18 +129,90 @@ def test_exact_match_takes_priority_and_respects_site_selection(reseed):
     reseed.request.assert_not_called()
 
 
-def test_matched_site_respects_rate_limit(reseed):
-    """域名主体命中后仍按本地站点域名走流控。"""
+def test_matched_site_respects_rate_limit(reseed, monkeypatch):
+    """域名主体命中后仍按本地站点域名走流控；流控只记冷却窗口，不封站也不原地等待。"""
     site = {"id": 6, "name": "M-Team", "domain": "m-team.io", "url": "https://kp.m-team.io/",
             "apikey": "test-key"}
     reseed.sites.get_indexer.side_effect = {}.get
     reseed.sites.get_indexers.return_value = [site]
     reseed.sites.check.return_value = (True, "触发站点流控")
+    waits = []
+    monkeypatch.setattr(iyuuautoseed.time, "sleep", lambda seconds: waits.append(seconds))
 
     assert _download(reseed, "api.m-team.cc", nickname="馒头", site="m-team") is False
 
-    reseed.sites.check.assert_called_once_with("m-team.io")
+    reseed.sites.check.assert_called_with("m-team.io")
     reseed.request.assert_not_called()
+    # 不原地等待：只记窗口，本轮剩余候选跳过，站点本身不判不可用
+    assert waits == []
+    assert reseed.plugin._site_cooldown["m-team.io"] > time.time()
+    assert reseed.plugin._site_down == set()
+
+
+def test_rate_limit_window_ends_then_seed_downloads(reseed, monkeypatch):
+    """一次流控只影响当轮，窗口过去后该站照常取种并添加。"""
+    site = {"id": 6, "name": "示例站", "domain": "pt.example.cn", "url": "https://pt.example.cn/",
+            "cookie": "uid=1", "ua": "test-ua"}
+    reseed.sites.get_indexer.side_effect = {}.get
+    reseed.sites.get_indexers.return_value = [site]
+    reseed.sites.check.return_value = (True, "站点限流：Request frequency limit, please try in 5 seconds.")
+    reseed.torrent.download_torrent.return_value = (None, TORRENT_CONTENT, None, None, None)
+
+    assert _download(reseed, "https://pt.example.cn/", "download.php?id={}",
+                     nickname="示例站", site="example") is False
+    assert list(reseed.plugin._site_cooldown.values())[0] > time.time()
+    assert reseed.plugin._site_down == set()
+
+    # 窗口过期后放行
+    reseed.plugin._site_cooldown = {}
+    reseed.sites.check.return_value = (False, "")
+
+    assert _download(reseed, "https://pt.example.cn/", "download.php?id={}",
+                     nickname="示例站", site="example") is True
+    assert reseed.plugin.success == 1
+
+
+def test_rate_limit_long_window_is_kept_whole(reseed):
+    """长窗口原样保留，不被截成短窗口反复重试，冷却期内该站直接跳过。"""
+    plugin = reseed.plugin
+    plugin._site_cooldown = {"m-team.io": time.time() + 3600}
+
+    assert plugin._IYUUAutoSeed__site_cooldown_ready("m-team.io") is False
+    assert plugin._site_cooldown["m-team.io"] > time.time() + 3000
+    assert plugin._site_down == set()
+
+
+def test_rate_limit_cooldown_skips_following_seeds(reseed):
+    """冷却窗口内该站后续候选直接跳过，不再打站点。"""
+    plugin = reseed.plugin
+    reseed.sites.get_indexer.side_effect = {}.get
+    reseed.sites.get_indexers.return_value = [
+        {"id": 6, "name": "M-Team", "domain": "m-team.io", "url": "https://kp.m-team.io/",
+         "apikey": "test-key"},
+    ]
+    plugin._site_cooldown = {"m-team.io": time.time() + 60}
+
+    assert _download(reseed, "api.m-team.cc", nickname="馒头", site="m-team") is False
+
+    reseed.sites.check.assert_not_called()
+    reseed.request.assert_not_called()
+    assert plugin.skipped == 1
+
+
+def test_quota_wording_without_status_skips_round(reseed):
+    """配额文案没有状态码时只本轮跳过，不写站点窗口，也不判种子失效。"""
+    site = {"id": 6, "name": "示例站", "domain": "pt.example.cn", "url": "https://pt.example.cn/",
+            "cookie": "uid=1"}
+    reseed.sites.get_indexer.side_effect = {}.get
+    reseed.sites.get_indexers.return_value = [site]
+    reseed.torrent.download_torrent.return_value = (
+        None, None, None, None, "站点限流：本站每小时下载数已达上限")
+
+    assert _download(reseed, "https://pt.example.cn/", "download.php?id={}",
+                     nickname="示例站", site="example") is False
+
+    assert reseed.plugin._site_cooldown == {}
+    assert reseed.plugin._permanent_error_caches == {}
 
 
 def test_api_falls_back_to_iyuu_host(reseed):
@@ -145,7 +234,7 @@ def test_api_falls_back_to_iyuu_host(reseed):
 
 
 def test_api_base_without_guessed_api_prefix(reseed):
-    """兜底不再猜 api. 子域，多级域名不会被拼成 api.test.test-m-team.test 这类主机。"""
+    """站点地址是多级域名时 api. 前缀只加在注册域名上，不会拼成 api.test.test-m-team.test 这类主机。"""
     site = {"id": 6, "name": "馒头", "domain": "test.test-m-team.test",
             "url": "https://test.test-m-team.test/", "apikey": "test-key"}
     reseed.sites.get_indexer.side_effect = {}.get
@@ -313,9 +402,11 @@ def test_api_endpoint_skipped_after_all_bases_failed(reseed):
     reseed.request.return_value.post_res.side_effect = fake_post
 
     _download(reseed, "api.m-team.invalid", nickname="馒头", site="m-team")
-    assert len(attempts) == 3
+    # 候选已包含注册域名与 api 子域，共四次：站点地址、IYUU 主机、注册域名、api 子域
+    assert len(attempts) == 4
+    assert attempts[-1] == "https://api.m-team.io/api/torrent/genDlToken"
     _download(reseed, "api.m-team.invalid", nickname="馒头", site="m-team")
-    assert len(attempts) == 3
+    assert len(attempts) == 4
 
 
 def test_stale_cached_api_base_falls_through(reseed):
@@ -494,8 +585,8 @@ def test_unrelated_site_is_not_matched(reseed):
     reseed.request.assert_not_called()
 
 
-def test_candidate_hash_mismatch_is_not_added(reseed):
-    """取到的种子与目标 info_hash 不一致时不得提交下载器，也不写成功缓存。"""
+def test_candidate_hash_mismatch_falls_back_to_site_seed(reseed):
+    """目标 hash 对不上但种子内容可用时按站点种子兜底添加，交给下载器去重。"""
     other_info = b"d" + _bstr(b"name") + _bstr(b"other.iso") + b"e"
     reseed.sites.get_indexer.side_effect = {}.get
     reseed.sites.get_indexers.return_value = [
@@ -508,8 +599,204 @@ def test_candidate_hash_mismatch_is_not_added(reseed):
     reseed.torrent.download_torrent.return_value = (
         None, b"d" + _bstr(b"info") + other_info + b"e", None, None, None)
 
-    assert _download(reseed, "api.m-team.cc", nickname="馒头", site="m-team") is False
+    assert _download(reseed, "api.m-team.cc", nickname="馒头", site="m-team") is True
 
-    reseed.service.instance.add_torrent.assert_not_called()
-    assert reseed.plugin._success_caches == {}
-    assert SEED_HASH not in reseed.plugin._permanent_error_caches
+    reseed.service.instance.add_torrent.assert_called_once()
+    assert reseed.plugin._permanent_error_caches == {}
+
+
+def test_fallback_site_key_uses_registered_domain(reseed):
+    """兜底匹配时 domain 键为站点地址，流控只认注册域。"""
+    site = {"id": 48, "name": "示例站", "domain": "https://pt.example.cn/",
+            "url": "https://pt.example.cn/", "apikey": "test-key"}
+    reseed.plugin._sites = [48]
+    reseed.sites.get_indexer.side_effect = {}.get
+    reseed.sites.get_indexers.return_value = [site]
+    reseed.request.return_value.post_res.return_value.json.return_value = {
+        "data": "https://download.example/torrent"
+    }
+    reseed.torrent.download_torrent.return_value = (None, TORRENT_CONTENT, None, None, None)
+
+    assert _download(reseed, "https://pt.example.net/", nickname="示例站", site="example") is True
+    reseed.sites.check.assert_called_once_with("example.cn")
+
+
+def test_site_failure_holds_site_after_three_rounds(reseed):
+    """站点连续三轮整站失败后进入熔断：熔断区间内不再请求，同一段失败只提醒一次。"""
+    plugin = reseed.plugin
+    plugin._round_seq = 3
+
+    for _ in range(2):
+        plugin._site_down = {"pt.example.cn"}
+        plugin._site_down_reason = {"pt.example.cn": "credential"}
+        plugin._IYUUAutoSeed__escalate_site_failures()
+
+    assert plugin._site_hold_until == {}
+
+    plugin._site_down = {"pt.example.cn"}
+    plugin._site_down_reason = {"pt.example.cn": "credential"}
+    plugin._hold_notices = []
+    plugin._IYUUAutoSeed__escalate_site_failures()
+
+    # 第三轮失败后跳过后续 1 轮：本轮序号 3，第 4 轮跳过、第 5 轮放行
+    assert plugin._site_hold_until["pt.example.cn"] == 5
+    assert plugin._hold_notices and "连续 3 轮" in plugin._hold_notices[0]
+
+    # 第四轮不再重复提醒，跳过轮数翻倍
+    plugin._round_seq = 4
+    plugin._site_down = {"pt.example.cn"}
+    plugin._site_down_reason = {"pt.example.cn": "credential"}
+    plugin._hold_notices = []
+    plugin._IYUUAutoSeed__escalate_site_failures()
+    assert plugin._hold_notices == []
+    assert plugin._site_fail_rounds["pt.example.cn"] == 4
+    assert plugin._site_hold_until["pt.example.cn"] == 7
+
+
+def test_site_hold_skips_requests_and_success_clears(reseed):
+    """熔断区间内不请求站点；取种成功后区间与计数一起清零。"""
+    site = {"id": 6, "name": "示例站", "domain": "pt.example.cn", "url": "https://pt.example.cn/",
+            "cookie": "uid=1"}
+    reseed.sites.get_indexer.side_effect = {}.get
+    reseed.sites.get_indexers.return_value = [site]
+    plugin = reseed.plugin
+    plugin._round_seq = 1
+    plugin._site_hold_until = {"example.cn": 99}
+
+    assert _download(reseed, "https://pt.example.cn/", "download.php?id={}",
+                     nickname="示例站", site="example") is False
+    reseed.torrent.download_torrent.assert_not_called()
+
+    plugin._site_fail_rounds = {"example.cn": 4}
+    plugin._site_alerted = {"example.cn"}
+    plugin._IYUUAutoSeed__clear_site_failure("example.cn")
+
+    assert "example.cn" not in plugin._site_hold_until
+    assert "example.cn" not in plugin._site_fail_rounds
+    assert plugin._site_alerted == set()
+
+
+def test_rate_limit_category_does_not_hold_site(reseed):
+    """流控与配额自带窗口，不参与跨轮熔断，避免一次短限流变成整轮停站。"""
+    plugin = reseed.plugin
+    plugin._site_down = {"m-team.io"}
+    plugin._site_down_reason = {"m-team.io": "rate"}
+
+    plugin._IYUUAutoSeed__escalate_site_failures()
+
+    assert plugin._site_fail_rounds == {}
+    assert plugin._site_hold_until == {}
+
+
+def test_expired_hold_allows_probe_next_round(reseed):
+    """熔断区间结束的当轮放行，失败再按更长区间重新熔断。"""
+    plugin = reseed.plugin
+    plugin._round_seq = 6
+    plugin._site_hold_until = {"pt.example.cn": 5}
+
+    assert plugin._IYUUAutoSeed__site_held("pt.example.cn") is False
+    assert plugin._site_hold_until == {}
+
+
+def test_hold_skips_rounds_regardless_of_schedule_gap(reseed):
+    """任务间隔再长熔断也按轮生效：第 4 轮跳过、第 5 轮放行、第 6/7 轮再跳过。"""
+    plugin = reseed.plugin
+    domain = "pt.example.cn"
+
+    def fail_round(seq):
+        plugin._round_seq = seq
+        plugin._site_down = {domain}
+        plugin._site_down_reason = {domain: "credential"}
+        plugin._IYUUAutoSeed__escalate_site_failures()
+
+    for seq in (1, 2, 3):
+        fail_round(seq)
+
+    plugin._round_seq = 4
+    assert plugin._IYUUAutoSeed__site_held(domain) is True
+
+    plugin._round_seq = 5
+    assert plugin._IYUUAutoSeed__site_held(domain) is False
+    fail_round(5)
+
+    plugin._round_seq = 6
+    assert plugin._IYUUAutoSeed__site_held(domain) is True
+
+    plugin._round_seq = 7
+    assert plugin._IYUUAutoSeed__site_held(domain) is True
+
+    plugin._round_seq = 8
+    assert plugin._IYUUAutoSeed__site_held(domain) is False
+
+
+def test_dead_samples_keep_first_three(reseed):
+    """通知里的判定失效示例最多三条，避免消息被刷屏。"""
+    plugin = reseed.plugin
+    plugin._dead_samples = []
+
+    for index in range(5):
+        plugin._IYUUAutoSeed__mark_seed_dead(f"hash-{index}", f"示例站 取种失败：原因 {index}")
+
+    assert len(plugin._dead_samples) == 3
+    assert plugin._dead_samples[0].endswith("原因 0")
+
+
+def test_compact_keeps_chinese_characters():
+    """压缩分隔符时保留中文：「PT时间」不能变成 "pt" 去和 IYUU 的 pt 站点撞车。"""
+    compact = IYUUAutoSeed._IYUUAutoSeed__compact
+
+    assert compact("PT时间") == "pt时间"
+    assert compact("M-Team") == "mteam"
+    assert compact("  HDSky ") == "hdsky"
+    assert compact("pt") == "pt"
+
+
+def test_chinese_site_name_does_not_match_short_slug(reseed):
+    """IYUU 站点标识是 pt 时，中文站名去掉中文后的字母不能当成命中依据。"""
+    reseed.sites.get_indexer.side_effect = {}.get
+    reseed.sites.get_indexers.return_value = [
+        {"id": 6, "name": "PT时间", "domain": "pttime.org", "url": "https://www.pttime.org/"},
+        {"id": 7, "name": "躺平PT", "domain": "tangpt.top", "url": "https://www.tangpt.top/"},
+    ]
+
+    assert _download(reseed, "pt.sjtu.edu.cn", "download.php?id={id}",
+                     nickname="葡萄", site="pt") is False
+
+    reseed.sites.check.assert_not_called()
+    reseed.torrent.download_torrent.assert_not_called()
+
+
+def test_name_match_across_domains_logs_debug(reseed, monkeypatch):
+    """按名称命中的站点域名与 IYUU 记录不同（换域名/备用域名）时留一条 debug。"""
+
+    class _Recorder:
+        def __init__(self):
+            self.debugs = []
+
+        def debug(self, message, *args, **kwargs):
+            self.debugs.append(str(message))
+
+        def info(self, *args, **kwargs):
+            pass
+
+        def warning(self, *args, **kwargs):
+            pass
+
+        def error(self, *args, **kwargs):
+            pass
+
+    recorder = _Recorder()
+    monkeypatch.setattr(iyuuautoseed, "logger", recorder)
+    reseed.sites.get_indexer.side_effect = {}.get
+    reseed.sites.get_indexers.return_value = [
+        {"id": 6, "name": "蝴蝶", "domain": "hamsters.space", "url": "https://hamsters.space/",
+         "cookie": "test-cookie", "ua": "test-ua"},
+    ]
+    reseed.torrent.download_torrent.return_value = (None, TORRENT_CONTENT, None, None, None)
+
+    assert _download(reseed, "hudbt.hust.edu.cn", "download.php?id={id}",
+                     nickname="蝴蝶", site="hudbt") is True
+
+    matched_logs = [message for message in recorder.debugs if "辅种站点匹配" in message]
+    assert len(matched_logs) == 1
+    assert "按名称匹配到不同域名" in matched_logs[0]
